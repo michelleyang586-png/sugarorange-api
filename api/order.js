@@ -127,6 +127,59 @@ async function manageDelivery(t,body){
   }
   return result;
 }
+// 自取拆批：同一訂單的配送及收款明細拆成兩筆；原訂單總數、總金額不變。
+// 僅允許尚未交貨、尚未收款的自取明細，避免動到既有會計紀錄。
+async function splitPickup(t, body) {
+  const detailId = safeStr(body.detailId,80);
+  const splitQty = positiveInt(body.splitQty);
+  if (!detailId || !splitQty) throw httpError('請提供配送編號及拆出盒數');
+  const [details,payments,orders] = await Promise.all([
+    read(t,'配送明細!A2:S'),read(t,'收款紀錄!A2:L'),read(t,'訂單總表!A2:U')
+  ]);
+  const i=details.findIndex(r=>r[0]===detailId);
+  if(i<0) throw httpError('找不到配送明細，請重新整理',404);
+  const d=details[i], orderId=d[1], qty=Number(d[7]);
+  if(d[4]!=='自取') throw httpError('只有自取訂單可以拆批');
+  if(d[13]==='已出貨'||d[12]) throw httpError('此批已交貨，不可拆分');
+  if(!Number.isSafeInteger(qty)||qty<=1||splitQty>=qty) throw httpError('拆出盒數必須大於 0，且小於尚未交貨盒數');
+  const pi=payments.findIndex(r=>r[2]===detailId);
+  if(pi<0) throw httpError('找不到對應收款紀錄，請人工核對');
+  const p=payments[pi], oldDue=Number(p[4]), oldPaid=Number(p[6]||0);
+  if(oldPaid!==0 || p[7]==='已收款') throw httpError('已有收款紀錄，請勿拆分');
+  if(!Number.isSafeInteger(oldDue)||oldDue<0||Number(d[10]||0)!==0) throw httpError('自取金額異常，請人工核對');
+  if(!orders.some(r=>r[0]===orderId)) throw httpError('找不到原訂單，請人工核對');
+  // 以原明細應收金額按盒數比例拆分，兼容歷史售價；不得改動訂單總額。
+  const newDue=Math.round(oldDue*splitQty/qty), remainDue=oldDue-newDue;
+  const remainingQty=qty-splitQty, ts=nowTW();
+  const existingIds=new Set(details.map(r=>r[0]));
+  let newDetailId=id('DL');
+  while(existingIds.has(newDetailId)) newDetailId=id('DL');
+  const newPaymentId=id('PY');
+  const nd=Array.from({length:19},(_,n)=>d[n]??'');
+  nd[0]=newDetailId;nd[7]=splitQty;nd[8]=0;nd[9]=0;nd[10]=0;
+  nd[11]='';nd[12]='';nd[13]='待安排';nd[18]=ts;
+  const np=Array.from({length:12},(_,n)=>p[n]??'');
+  np[0]=newPaymentId;np[2]=newDetailId;np[4]=newDue;np[6]=0;np[7]='待收款';np[8]='';np[9]='';np[10]='';np[11]=ts;
+  const meta=await sheets(t,'?fields=sheets(properties(sheetId,title))');
+  const ids=Object.fromEntries((meta.sheets||[]).map(s=>[s.properties.title,s.properties.sheetId]));
+  for(const tab of [TABS.details,TABS.payments]) if(ids[tab]===undefined) throw httpError('缺少工作表：'+tab,500);
+  const val=v=>({userEnteredValue:typeof v==='number'?{numberValue:v}:{stringValue:String(v??'')}});
+  const update=(sheetId,rowIndex,col,value)=>({updateCells:{range:{sheetId,startRowIndex:rowIndex,endRowIndex:rowIndex+1,startColumnIndex:col,endColumnIndex:col+1},rows:[{values:[val(value)]}],fields:'userEnteredValue'}});
+  const appendRows=(sheetId,rows)=>({appendCells:{sheetId,rows:rows.map(r=>({values:r.map(val)})),fields:'userEnteredValue'}});
+  // 一個 Google Sheets batchUpdate 呼叫處理全部變更，避免拆批後盒數或金額只更新一半。
+  const requests=[
+    update(ids[TABS.details],i+1,7,remainingQty),
+    update(ids[TABS.details],i+1,18,ts),
+    update(ids[TABS.payments],pi+1,4,remainDue),
+    update(ids[TABS.payments],pi+1,11,ts),
+    appendRows(ids[TABS.details],[nd]),
+    appendRows(ids[TABS.payments],[np])
+  ];
+  try { await sheets(t,':batchUpdate','POST',{requests}); }
+  catch(e) { throw httpError('拆批寫入結果不明，請重新整理核對，勿立即重試：'+e.message,503); }
+  return {orderId,detailId,newDetailId,remainingQty,splitQty,remainDue,newDue};
+}
+
 // LINE access token 必須由 LINE 官方 verify API 驗證，絕不相信前端自行傳來的 userId。
 async function verifiedLineUser(req){
   const token=(req.headers.authorization||'').match(/^Bearer (.+)$/i)?.[1];
@@ -498,6 +551,10 @@ if (source === '後台手動輸入') {
       const customerSourceOptions = [...new Set(Object.values(customerSourcesByOrder).flat())]
         .filter(x => x !== '待分類').sort((a,b) => a.localeCompare(b, 'zh-Hant'));
       return send(res,200,{status:'success',orders,details,payments,customerSourcesByOrder,customerSourceOptions,settings:await settings(t)});
+    }
+    if(req.method==='POST'&&action==='splitPickup'){
+      await requireAdmin(req);const t=await accessToken();
+      return send(res,200,{status:'success',...await splitPickup(t,req.body||{})});
     }
     if(req.method==='POST'&&['setShipDate','markPaid','markShipped'].includes(action)){
       await requireAdmin(req);const t=await accessToken();
